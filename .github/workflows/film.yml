@@ -104,6 +104,10 @@ jobs:
           for n in $(gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[].name' | grep '^seg' || true); do gh release delete-asset "$TAG" "$n" --repo "$FILMS_REPO" --yes >/dev/null; done
           echo "published"
 
+  # UNTESTED SCAFFOLDING. This job has never fired. It is here so a failure has
+  # somewhere to surface, but nobody has watched it work, so do not treat it as
+  # an alarm. The route to a human is Instinct reading this repo's issues on a
+  # schedule; until that polling exists, a red run here is seen by nobody.
   notify:
     needs: [shard, join]
     if: failure()
