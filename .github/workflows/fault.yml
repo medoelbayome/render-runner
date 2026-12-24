@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: bad_token or truncate
+        description: truncate, bad_token or collision
         required: true
         default: truncate
 
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  FILMS_REPO: medoelbayome/renders
+  GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
 
 jobs:
   fault:
@@ -20,27 +20,39 @@ jobs:
     steps:
       - name: Fault probe
         env:
-          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+          FILMS_REPO: ${{ secrets.FILMS_REPO }}
         run: |
           set -uo pipefail
           TAG="fault-${GITHUB_RUN_ID}"
           MODE="${{ inputs.mode }}"
           echo "mode $MODE"
-          head -c 400000000 /dev/zero > big.bin
           if [ "$MODE" = "bad_token" ]; then
-            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || echo "create with good token failed"
+            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || echo "create with the real token failed"
+            head -c 20000000 /dev/zero > big.bin
             if GH_TOKEN=not-a-real-token gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>bad.log; then
-              echo "RESULT bad token upload SUCCEEDED (unexpected)"
+              echo "RESULT bad token upload SUCCEEDED which would be wrong"
             else
-              echo "RESULT bad token upload FAILED LOUDLY exit $?"
+              echo "RESULT bad token upload failed loudly exit $?"
               head -3 bad.log
             fi
           fi
           if [ "$MODE" = "truncate" ]; then
             gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || true
+            head -c 400000000 /dev/zero > big.bin
             timeout 5 gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>trunc.log
-            rc=$?
-            echo "RESULT truncated upload exit $rc"
-            echo "assets listed after interruption:"
-            gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) \(.size)"' 2>&1 || true
+            echo "RESULT truncated upload exit $?"
+            echo "assets listed after the interruption:"
+            gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) size=\(.size) state=\(.state)"' 2>&1 || true
+          fi
+          if [ "$MODE" = "collision" ]; then
+            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || echo "create failed"
+            head -c 50000000 /dev/zero > big.bin
+            gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null
+            echo "after first upload:"
+            gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) size=\(.size)"'
+            head -c 20000000 /dev/zero > big.bin
+            gh release upload "$TAG" big.bin --repo "$FILMS_REPO" --clobber >/dev/null
+            echo "after clobbering upload:"
+            gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) size=\(.size)"'
+            echo "asset count $(gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets | length')"
           fi
