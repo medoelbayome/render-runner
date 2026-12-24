@@ -1,0 +1,46 @@
+name: fault
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: bad_token or truncate
+        required: true
+        default: truncate
+
+permissions:
+  contents: read
+
+env:
+  FILMS_REPO: medoelbayome/renders
+
+jobs:
+  fault:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fault probe
+        env:
+          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+        run: |
+          set -uo pipefail
+          TAG="fault-${GITHUB_RUN_ID}"
+          MODE="${{ inputs.mode }}"
+          echo "mode $MODE"
+          head -c 400000000 /dev/zero > big.bin
+          if [ "$MODE" = "bad_token" ]; then
+            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || echo "create with good token failed"
+            if GH_TOKEN=not-a-real-token gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>bad.log; then
+              echo "RESULT bad token upload SUCCEEDED (unexpected)"
+            else
+              echo "RESULT bad token upload FAILED LOUDLY exit $?"
+              head -3 bad.log
+            fi
+          fi
+          if [ "$MODE" = "truncate" ]; then
+            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || true
+            timeout 5 gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>trunc.log
+            rc=$?
+            echo "RESULT truncated upload exit $rc"
+            echo "assets listed after interruption:"
+            gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) \(.size)"' 2>&1 || true
+          fi
