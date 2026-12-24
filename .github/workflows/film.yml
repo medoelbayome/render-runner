@@ -1,0 +1,92 @@
+name: film
+
+on:
+  workflow_dispatch:
+    inputs:
+      film:
+        description: internal film id
+        required: true
+        default: f1
+
+permissions:
+  contents: read
+
+env:
+  FRAMES: "4049"
+  SHARDS: "4"
+  SOURCE_REPO: medoelbayome/render-pipeline
+  FILMS_REPO: medoelbayome/renders
+
+jobs:
+  shard:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Render slice
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone --quiet --depth 1 "git@github.com:${SOURCE_REPO}.git" code
+          rm -f ~/.ssh/id_ed25519
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --quiet pillow numpy
+          N=${FRAMES}; S=${{ matrix.shard }}; P=$(( (N + SHARDS - 1) / SHARDS ))
+          A=$(( S * P )); B=$(( A + P )); if [ "$B" -gt "$N" ]; then B=$N; fi
+          want=$(( B - A ))
+          echo "slice $S frames $want cpus $(nproc)"
+          t0=$(date +%s)
+          python3 code/render_bench.py --start "$A" --stop "$B" --workers 1 --mode raw --outdir out
+          t1=$(date +%s)
+          got=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 out/seg*.mp4)
+          echo "slice $S encoded $got expected $want seconds $(( t1 - t0 ))"
+          if [ "$got" != "$want" ]; then echo "slice $S FRAME COUNT MISMATCH"; exit 1; fi
+          TAG="film-${{ inputs.film }}"
+          gh release view "$TAG" --repo "$FILMS_REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes internal >/dev/null 2>&1 || true
+          gh release upload "$TAG" out/seg*.mp4 --repo "$FILMS_REPO" --clobber >/dev/null
+          echo "slice $S uploaded"
+
+  join:
+    needs: shard
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Join verify publish
+        env:
+          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          TAG="film-${{ inputs.film }}"
+          mkdir -p segs && cd segs
+          gh release download "$TAG" --repo "$FILMS_REPO" --pattern 'seg*.mp4' >/dev/null
+          ls -1 seg*.mp4 | sort | sed "s|^|file '|;s|$|'|" > list.txt
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i list.txt -c copy ../film.mp4
+          cd ..
+          frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 film.mp4)
+          dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 film.mp4)
+          echo "joined frames $frames expected ${FRAMES} duration $dur"
+          if [ "$frames" != "${FRAMES}" ]; then echo "JOINED FRAME COUNT MISMATCH"; exit 1; fi
+          ffmpeg -hide_banner -nostats -i film.mp4 -vf freezedetect=n=-60dB:d=2 -map 0:v -f null - 2> freeze.log || true
+          if grep -q freeze_start freeze.log; then echo "FREEZE DETECTED"; exit 1; fi
+          ffmpeg -hide_banner -nostats -i film.mp4 -vf blackdetect=d=0.5:pix_th=0.10 -map 0:v -f null - 2> black.log || true
+          if grep -q black_start black.log; then echo "BLACK SEGMENT DETECTED"; exit 1; fi
+          echo "checks passed"
+          gh release upload "$TAG" film.mp4 --repo "$FILMS_REPO" --clobber >/dev/null
+          mkdir -p verify
+          gh release download "$TAG" --repo "$FILMS_REPO" --pattern film.mp4 --dir verify >/dev/null
+          a=$(sha256sum film.mp4 | cut -d' ' -f1)
+          b=$(sha256sum verify/film.mp4 | cut -d' ' -f1)
+          if [ "$a" != "$b" ]; then echo "ROUND TRIP HASH MISMATCH"; exit 1; fi
+          echo "round trip intact"
+          for n in $(gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[].name' | grep '^seg' || true); do gh release delete-asset "$TAG" "$n" --repo "$FILMS_REPO" --yes >/dev/null; done
+          echo "published"
