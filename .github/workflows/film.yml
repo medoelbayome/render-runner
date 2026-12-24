@@ -2,11 +2,6 @@ name: film
 
 on:
   workflow_dispatch:
-    inputs:
-      film:
-        description: internal film id
-        required: true
-        default: f1
 
 permissions:
   contents: read
@@ -14,8 +9,7 @@ permissions:
 env:
   FRAMES: "4049"
   SHARDS: "4"
-  SOURCE_REPO: medoelbayome/render-pipeline
-  FILMS_REPO: medoelbayome/renders
+  GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
 
 jobs:
   shard:
@@ -28,14 +22,27 @@ jobs:
       - name: Render slice
         env:
           DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
-          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          FILMS_REPO: ${{ secrets.FILMS_REPO }}
         run: |
           set -euo pipefail
+          if [ -z "${SOURCE_REPO:-}" ] || [ -z "${FILMS_REPO:-}" ] || [ -z "${DEPLOY_KEY:-}" ] || [ -z "${GH_TOKEN:-}" ]; then
+            echo "CREDENTIAL PROBLEM: SOURCE_REPO, FILMS_REPO, DEPLOY_KEY or FILMS_TOKEN is empty. Fix it in Settings, Secrets and variables, Actions."
+            exit 1
+          fi
+          if ! gh api "repos/${FILMS_REPO}" --jq .name > /dev/null 2>&1; then
+            echo "CREDENTIAL PROBLEM: FILMS_TOKEN cannot read the films repository. It has probably expired or lost its Contents permission. Rotate FILMS_TOKEN in Settings, Secrets and variables, Actions."
+            exit 1
+          fi
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
-          git clone --quiet --depth 1 "git@github.com:${SOURCE_REPO}.git" code
+          if ! git clone --quiet --depth 1 "git@github.com:${SOURCE_REPO}.git" code 2>clone.log; then
+            echo "CREDENTIAL PROBLEM: the deploy key could not clone the source repository. The key may have been removed there, or the DEPLOY_KEY secret replaced. Check the deploy keys on that repository."
+            head -5 clone.log
+            exit 1
+          fi
           rm -f ~/.ssh/id_ed25519
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
@@ -50,8 +57,10 @@ jobs:
           got=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 out/seg*.mp4)
           echo "slice $S encoded $got expected $want seconds $(( t1 - t0 ))"
           if [ "$got" != "$want" ]; then echo "slice $S FRAME COUNT MISMATCH"; exit 1; fi
-          TAG="film-${{ inputs.film }}"
-          gh release view "$TAG" --repo "$FILMS_REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes internal >/dev/null 2>&1 || true
+          TAG="film-${GITHUB_RUN_ID}"
+          if ! gh release view "$TAG" --repo "$FILMS_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes internal >/dev/null
+          fi
           gh release upload "$TAG" out/seg*.mp4 --repo "$FILMS_REPO" --clobber >/dev/null
           echo "slice $S uploaded"
 
@@ -61,12 +70,16 @@ jobs:
     steps:
       - name: Join verify publish
         env:
-          GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
+          FILMS_REPO: ${{ secrets.FILMS_REPO }}
         run: |
           set -euo pipefail
+          if [ -z "${FILMS_REPO:-}" ] || [ -z "${GH_TOKEN:-}" ]; then
+            echo "CREDENTIAL PROBLEM: FILMS_REPO or FILMS_TOKEN is empty. Fix it in Settings, Secrets and variables, Actions."
+            exit 1
+          fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          TAG="film-${{ inputs.film }}"
+          TAG="film-${GITHUB_RUN_ID}"
           mkdir -p segs && cd segs
           gh release download "$TAG" --repo "$FILMS_REPO" --pattern 'seg*.mp4' >/dev/null
           ls -1 seg*.mp4 | sort | sed "s|^|file '|;s|$|'|" > list.txt
@@ -90,3 +103,17 @@ jobs:
           echo "round trip intact"
           for n in $(gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[].name' | grep '^seg' || true); do gh release delete-asset "$TAG" "$n" --repo "$FILMS_REPO" --yes >/dev/null; done
           echo "published"
+
+  notify:
+    needs: [shard, join]
+    if: failure()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open a failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "${{ github.repository }}" --title "render run ${{ github.run_number }} failed" --body "Run ${{ github.run_number }} failed. Open the run to see which step, and check the credential messages first if the failure is at the start."
