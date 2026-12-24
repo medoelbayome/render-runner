@@ -32,17 +32,19 @@ jobs:
             if GH_TOKEN=not-a-real-token gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>bad.log; then
               echo "RESULT bad token upload SUCCEEDED which would be wrong"
             else
-              echo "RESULT bad token upload failed loudly exit $?"
+              echo "RESULT bad token upload failed loudly"
               head -3 bad.log
             fi
           fi
           if [ "$MODE" = "truncate" ]; then
             gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || true
-            head -c 400000000 /dev/zero > big.bin
-            timeout 5 gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>trunc.log
-            echo "RESULT truncated upload exit $?"
+            head -c 1500000000 /dev/zero > big.bin
+            rc=0
+            timeout 5 gh release upload "$TAG" big.bin --repo "$FILMS_REPO" >/dev/null 2>trunc.log || rc=$?
+            echo "RESULT truncated upload exit $rc"
             echo "assets listed after the interruption:"
             gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets[] | "\(.name) size=\(.size) state=\(.state)"' 2>&1 || true
+            echo "asset count $(gh release view "$TAG" --repo "$FILMS_REPO" --json assets -q '.assets | length' 2>/dev/null || echo unknown)"
           fi
           if [ "$MODE" = "collision" ]; then
             gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes t >/dev/null 2>&1 || echo "create failed"
