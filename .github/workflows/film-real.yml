@@ -89,7 +89,7 @@ jobs:
           TAG="film-${GITHUB_RUN_ID}"
           mkdir -p segs && cd segs
           gh release download "$TAG" --repo "$FILMS_REPO" --pattern 'seg*.mp4' >/dev/null
-          ls -1 | sort -V > list.txt
+          ls -1 seg*.mp4 | sort -V > list.txt
           sed -i "s|^|file '|;s|$|'|" list.txt
           cat list.txt
           ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i list.txt -c copy ../film.mp4
