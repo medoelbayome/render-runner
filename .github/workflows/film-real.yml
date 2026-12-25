@@ -103,7 +103,11 @@ jobs:
             exit 1
           fi
           ffmpeg -hide_banner -nostats -i film.mp4 -vf freezedetect=n=-60dB:d=2 -map 0:v -f null - 2> freeze.log || true
-          if grep -q freeze_start freeze.log; then echo "FREEZE DETECTED"; exit 1; fi
+          if grep -q freeze_start freeze.log; then
+            echo "FREEZE DETECTED - intervals:"
+            grep -E 'freeze_(start|end|duration)' freeze.log | head -40 || true
+            exit 1
+          fi
           ffmpeg -hide_banner -nostats -i film.mp4 -vf blackdetect=d=0.5:pix_th=0.10 -map 0:v -f null - 2> black.log || true
           if grep -q black_start black.log; then echo "BLACK SEGMENT DETECTED"; exit 1; fi
           echo "checks passed"
