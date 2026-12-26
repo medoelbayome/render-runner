@@ -1,0 +1,45 @@
+name: frames-hash
+
+on:
+  workflow_dispatch:
+    inputs:
+      shot:
+        description: 'Shot name to render and hash (for example: runout)'
+        required: true
+        default: 'runout'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  hash:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Render and hash every frame of one shot
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SHOT: ${{ inputs.shot }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SOURCE_REPO:-}" ] || [ -z "${DEPLOY_KEY:-}" ]; then
+            echo "CREDENTIAL PROBLEM: SOURCE_REPO or DEPLOY_KEY is empty."
+            exit 1
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          if ! git clone --quiet --depth 1 "git@github.com:${SOURCE_REPO}.git" code 2>clone.log; then
+            echo "CREDENTIAL PROBLEM: the deploy key could not clone the source repository."
+            head -5 clone.log
+            exit 1
+          fi
+          rm -f ~/.ssh/id_ed25519
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libgl1-mesa-dri libglx-mesa0 libgl1 libx11-6 libxext6 xvfb
+          python3 -m pip install --quiet moderngl pillow numpy
+          cd code/np99
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 hash_frames.py "$SHOT"
