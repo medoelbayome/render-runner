@@ -2,30 +2,112 @@ name: film-real
 
 on:
   workflow_dispatch:
+    inputs:
+      film_dir:
+        description: 'Directory inside the private source repo that holds the renderer bundle'
+        required: false
+        default: 'np99'
+        type: string
+      slice_script:
+        description: 'Script inside film_dir called as: python3 <script> <start_frame> <stop_frame> <out.mp4>'
+        required: false
+        default: 'render_segment.py'
+        type: string
+      total_frames:
+        description: 'Exact frame count of the finished film'
+        required: false
+        default: '4724'
+        type: string
+      end_seconds:
+        description: 'Exact duration of the finished film in seconds'
+        required: false
+        default: '196.85'
+        type: string
+      shards:
+        description: 'Number of slices to use when no shot table is given'
+        required: false
+        default: '4'
+        type: string
+      shot_table:
+        description: 'JSON array of frame boundaries, e.g. [0,1181,2362,3543,4724]. Empty means even slices.'
+        required: false
+        default: ''
+        type: string
+      output_name:
+        description: 'Asset name of the finished film, without extension. This value is visible on this public run page, so keep it content-free.'
+        required: false
+        default: 'film'
+        type: string
 
 permissions:
   contents: read
 
 env:
-  TOTAL: "4724"
-  SHARDS: "4"
-  END_SECONDS: "196.85"
   GH_TOKEN: ${{ secrets.FILMS_TOKEN }}
 
 jobs:
-  shard:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total: ${{ steps.plan.outputs.total }}
+      output: ${{ steps.plan.outputs.output }}
+    steps:
+      - name: Work out the slices
+        id: plan
+        env:
+          TOTAL: ${{ inputs.total_frames }}
+          SHARDS: ${{ inputs.shards }}
+          TABLE: ${{ inputs.shot_table }}
+          OUTPUT: ${{ inputs.output_name }}
+        run: |
+          set -euo pipefail
+          python3 - > /tmp/plan.json <<'PY'
+          import json, math, os
+          total = int(os.environ['TOTAL'])
+          shards = int(os.environ['SHARDS'])
+          table = (os.environ.get('TABLE') or '').strip()
+          if total <= 0:
+              raise SystemExit('total_frames must be positive')
+          if table:
+              b = json.loads(table)
+              if not isinstance(b, list) or len(b) < 2:
+                  raise SystemExit('shot_table needs at least two boundaries')
+              if b[0] != 0:
+                  raise SystemExit('shot_table must start at 0')
+              if b[-1] != total:
+                  raise SystemExit('shot_table must end at total_frames (%d), got %s' % (total, b[-1]))
+              if any(x >= y for x, y in zip(b, b[1:])):
+                  raise SystemExit('shot_table must be strictly increasing')
+          else:
+              if shards < 1:
+                  raise SystemExit('shards must be at least 1')
+              per = int(math.ceil(total / float(shards)))
+              b = sorted(set(min(i * per, total) for i in range(shards + 1)))
+          print(json.dumps({'include': [{'shard': i, 'start': b[i], 'stop': b[i + 1]}
+                                        for i in range(len(b) - 1)]}))
+          PY
+          cat /tmp/plan.json
+          echo "matrix=$(cat /tmp/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "total=$TOTAL" >> "$GITHUB_OUTPUT"
+          echo "output=$OUTPUT" >> "$GITHUB_OUTPUT"
+
+  shard:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Render slice
         env:
           DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           FILMS_REPO: ${{ secrets.FILMS_REPO }}
+          FILM_DIR: ${{ inputs.film_dir }}
+          SLICE_SCRIPT: ${{ inputs.slice_script }}
+          OUTPUT: ${{ needs.plan.outputs.output }}
         run: |
           set -euo pipefail
           if [ -z "${SOURCE_REPO:-}" ] || [ -z "${FILMS_REPO:-}" ] || [ -z "${DEPLOY_KEY:-}" ] || [ -z "${GH_TOKEN:-}" ]; then
@@ -46,24 +128,31 @@ jobs:
             exit 1
           fi
           rm -f ~/.ssh/id_ed25519
+          if [ ! -d "code/${FILM_DIR}" ]; then
+            echo "FILM PROBLEM: no directory ${FILM_DIR} in the source repository."
+            exit 1
+          fi
+          if [ ! -f "code/${FILM_DIR}/${SLICE_SCRIPT}" ]; then
+            echo "FILM PROBLEM: no ${SLICE_SCRIPT} in ${FILM_DIR}."
+            exit 1
+          fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libegl1 libgl1-mesa-dri libglx-mesa0 libgl1 libx11-6 libxext6 xvfb
           python3 -m pip install --quiet moderngl pillow numpy
           S=${{ matrix.shard }}
-          PER=$(( (TOTAL + SHARDS - 1) / SHARDS ))
-          A=$(( S * PER ))
-          B=$(( A + PER ))
-          if [ "$B" -gt "$TOTAL" ]; then B=$TOTAL; fi
+          A=${{ matrix.start }}
+          B=${{ matrix.stop }}
+          WANT=$(( B - A ))
           echo "slice $S frames $A..$B cpus $(nproc)"
           t0=$(date +%s)
-          cd code/np99
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 render_segment.py "$A" "$B" out/seg.mp4
+          cd "code/${FILM_DIR}"
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 "$SLICE_SCRIPT" "$A" "$B" out/seg.mp4
           t1=$(date +%s)
           got=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 out/seg.mp4)
-          echo "slice $S encoded $got expected $(( B - A )) seconds $(( t1 - t0 ))"
-          if [ "$got" != "$(( B - A ))" ]; then echo "slice $S FRAME COUNT MISMATCH"; exit 1; fi
+          echo "slice $S encoded $got expected $WANT seconds $(( t1 - t0 ))"
+          if [ "$got" != "$WANT" ]; then echo "slice $S FRAME COUNT MISMATCH"; exit 1; fi
           cp out/seg.mp4 "seg$S.mp4"
-          TAG="film-${GITHUB_RUN_ID}"
+          TAG="${OUTPUT}-${GITHUB_RUN_ID}"
           if ! gh release view "$TAG" --repo "$FILMS_REPO" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$FILMS_REPO" --title "$TAG" --notes internal >/dev/null
           fi
@@ -71,13 +160,16 @@ jobs:
           echo "slice $S uploaded"
 
   join:
-    needs: shard
+    needs: [plan, shard]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Join verify publish
         env:
           FILMS_REPO: ${{ secrets.FILMS_REPO }}
+          OUTPUT: ${{ needs.plan.outputs.output }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+          END_SECONDS: ${{ inputs.end_seconds }}
         run: |
           set -euo pipefail
           if [ -z "${FILMS_REPO:-}" ] || [ -z "${GH_TOKEN:-}" ]; then
@@ -86,36 +178,36 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          TAG="film-${GITHUB_RUN_ID}"
+          TAG="${OUTPUT}-${GITHUB_RUN_ID}"
           mkdir -p segs && cd segs
           gh release download "$TAG" --repo "$FILMS_REPO" --pattern 'seg*.mp4' >/dev/null
           ls -1 seg*.mp4 | sort -V > list.txt
           sed -i "s|^|file '|;s|$|'|" list.txt
           cat list.txt
-          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i list.txt -c copy ../film.mp4
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i list.txt -c copy ../"${OUTPUT}.mp4"
           cd ..
-          frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 film.mp4)
-          dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 film.mp4)
+          frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "${OUTPUT}.mp4")
+          dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "${OUTPUT}.mp4")
           echo "joined frames $frames expected ${TOTAL} duration $dur"
           if [ "$frames" != "${TOTAL}" ]; then echo "JOINED FRAME COUNT MISMATCH"; exit 1; fi
           if ! awk -v d="$dur" -v e="$END_SECONDS" 'BEGIN{diff=d-e; if(diff<0)diff=-diff; exit !(diff<=0.15)}'; then
             echo "JOINED DURATION MISMATCH expected ${END_SECONDS}"
             exit 1
           fi
-          ffmpeg -hide_banner -nostats -i film.mp4 -vf freezedetect=n=-60dB:d=2 -map 0:v -f null - 2> freeze.log || true
+          ffmpeg -hide_banner -nostats -i "${OUTPUT}.mp4" -vf freezedetect=n=-60dB:d=2 -map 0:v -f null - 2> freeze.log || true
           if grep -q freeze_start freeze.log; then
             echo "FREEZE DETECTED - intervals:"
             grep -E 'freeze_(start|end|duration)' freeze.log | head -40 || true
             exit 1
           fi
-          ffmpeg -hide_banner -nostats -i film.mp4 -vf blackdetect=d=0.5:pix_th=0.10 -map 0:v -f null - 2> black.log || true
+          ffmpeg -hide_banner -nostats -i "${OUTPUT}.mp4" -vf blackdetect=d=0.5:pix_th=0.10 -map 0:v -f null - 2> black.log || true
           if grep -q black_start black.log; then echo "BLACK SEGMENT DETECTED"; exit 1; fi
           echo "checks passed"
-          gh release upload "$TAG" film.mp4 --repo "$FILMS_REPO" --clobber >/dev/null
+          gh release upload "$TAG" "${OUTPUT}.mp4" --repo "$FILMS_REPO" --clobber >/dev/null
           mkdir -p verify
-          gh release download "$TAG" --repo "$FILMS_REPO" --pattern film.mp4 --dir verify >/dev/null
-          a=$(sha256sum film.mp4 | cut -d' ' -f1)
-          b=$(sha256sum verify/film.mp4 | cut -d' ' -f1)
+          gh release download "$TAG" --repo "$FILMS_REPO" --pattern "${OUTPUT}.mp4" --dir verify >/dev/null
+          a=$(sha256sum "${OUTPUT}.mp4" | cut -d' ' -f1)
+          b=$(sha256sum "verify/${OUTPUT}.mp4" | cut -d' ' -f1)
           echo "sha_local $a"
           echo "sha_back  $b"
           if [ "$a" != "$b" ]; then echo "ROUND TRIP HASH MISMATCH"; exit 1; fi
@@ -124,7 +216,7 @@ jobs:
           echo "published"
 
   notify:
-    needs: [shard, join]
+    needs: [plan, shard, join]
     if: failure()
     runs-on: ubuntu-24.04
     permissions:
