@@ -75,7 +75,10 @@ repo's issues, a red run here is seen by nobody.
 168.708 s, both detectors clean, sha256 round trip intact, and no private repo
 name or token in any job log.
 
-`film-real` assembles the real offside film frame-exact (4724/4724, 196.833 s
-against 196.85) but stops at the freezedetect content check, which flags the
-holds the film makes on purpose. See `docs/state.md` in the private repo for the
-measured intervals and what settles it.
+`film-real` is green on the real offside film: 4724/4724 frames, 196.833 s,
+narration muxed, sha256 round trip intact, about five minutes wall on four
+runners against eleven on one core.
+
+Picking this up cold: the private source repo has `NEXT.md` at its top level -
+inputs, the slice-script contract, what the run asserts, the 25 MiB ceiling and
+the encoded-quarters trap, and what has and has not been proven.
