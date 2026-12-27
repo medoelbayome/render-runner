@@ -167,17 +167,31 @@ jobs:
       - name: Join verify publish
         env:
           FILMS_REPO: ${{ secrets.FILMS_REPO }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          FILM_DIR: ${{ inputs.film_dir }}
           OUTPUT: ${{ needs.plan.outputs.output }}
           TOTAL: ${{ needs.plan.outputs.total }}
           END_SECONDS: ${{ inputs.end_seconds }}
         run: |
           set -euo pipefail
-          if [ -z "${FILMS_REPO:-}" ] || [ -z "${GH_TOKEN:-}" ]; then
-            echo "CREDENTIAL PROBLEM: FILMS_REPO or FILMS_TOKEN is empty. Fix it in Settings, Secrets and variables, Actions."
+          if [ -z "${FILMS_REPO:-}" ] || [ -z "${GH_TOKEN:-}" ] || [ -z "${SOURCE_REPO:-}" ] || [ -z "${DEPLOY_KEY:-}" ]; then
+            echo "CREDENTIAL PROBLEM: FILMS_REPO, FILMS_TOKEN, SOURCE_REPO or DEPLOY_KEY is empty. Fix it in Settings, Secrets and variables, Actions."
             exit 1
           fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --quiet moderngl pillow numpy
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          if ! git clone --quiet --depth 1 "git@github.com:${SOURCE_REPO}.git" code 2>clone.log; then
+            echo "CREDENTIAL PROBLEM: the deploy key could not clone the source repository."
+            head -5 clone.log
+            exit 1
+          fi
+          rm -f ~/.ssh/id_ed25519
           TAG="${OUTPUT}-${GITHUB_RUN_ID}"
           mkdir -p segs && cd segs
           gh release download "$TAG" --repo "$FILMS_REPO" --pattern 'seg*.mp4' >/dev/null
@@ -193,6 +207,23 @@ jobs:
           if ! awk -v d="$dur" -v e="$END_SECONDS" 'BEGIN{diff=d-e; if(diff<0)diff=-diff; exit !(diff<=0.15)}'; then
             echo "JOINED DURATION MISMATCH expected ${END_SECONDS}"
             exit 1
+          fi
+          if [ -f "code/${FILM_DIR}/build_audio.py" ]; then
+            ( cd "code/${FILM_DIR}" && python3 build_audio.py )
+            ffmpeg -y -hide_banner -loglevel error -i "${OUTPUT}.mp4" -i "code/${FILM_DIR}/out/voice.wav" \
+              -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart "${OUTPUT}_av.mp4"
+            mv "${OUTPUT}_av.mp4" "${OUTPUT}.mp4"
+            a=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "${OUTPUT}.mp4" | head -1)
+            if [ "$a" != "audio" ]; then echo "AUDIO MISSING: the mux produced no audio stream"; exit 1; fi
+            adur=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "${OUTPUT}.mp4")
+            vdur=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "${OUTPUT}.mp4")
+            echo "audio track present duration $adur video $vdur"
+            if ! awk -v a="$adur" -v v="$vdur" 'BEGIN{d=a-v; if(d<0)d=-d; exit !(d<=0.25)}'; then
+              echo "AUDIO LENGTH MISMATCH against the picture"
+              exit 1
+            fi
+          else
+            echo "no build_audio.py in ${FILM_DIR}: publishing a silent video on purpose"
           fi
           ffmpeg -hide_banner -nostats -i "${OUTPUT}.mp4" -vf freezedetect=n=-60dB:d=2 -map 0:v -f null - 2> freeze.log || true
           if grep -q freeze_start freeze.log; then
